@@ -1,0 +1,9 @@
+// Entitlements need a paid Apple developer account. Leave empty to install with a free
+// team. To use Sign in with Apple, set this in LocalSigning.xcconfig:
+//   ZAPBIRD_ENTITLEMENTS = Runner/RunnerPaid.entitlements
+ZAPBIRD_ENTITLEMENTS =
+
+#include? "Pods/Target Support Files/Pods-Runner/Pods-Runner.debug.xcconfig"
+#include "Generated.xcconfig"
+
+#include? "LocalSigning.xcconfig"

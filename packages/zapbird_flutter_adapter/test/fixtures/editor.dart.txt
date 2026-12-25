@@ -1,0 +1,32 @@
+import 'package:flutter/material.dart';
+void main() => runApp(const Editor());
+class Editor extends StatefulWidget {
+  const Editor();
+  @override
+  State<Editor> createState() => _EditorState();
+}
+class _EditorState extends State<Editor> {
+  final controller = TextEditingController(text: 'Draft');
+  String changed = '';
+  String submitted = '';
+  bool tapped = false;
+  bool completed = false;
+  @override
+  void dispose() { controller.dispose(); super.dispose(); }
+  @override
+  Widget build(BuildContext context) => MaterialApp(home: Scaffold(body: Column(children: [
+    TextField(controller: controller,
+      decoration: InputDecoration(labelText: 'Message', hintText: 'Write here', border: OutlineInputBorder()),
+      keyboardType: TextInputType.multiline, textInputAction: TextInputAction.send,
+      minLines: 1, maxLines: 3,
+      onTap: () => setState(() { tapped = true; }),
+      onEditingComplete: () => setState(() { completed = true; }),
+      onChanged: (value) => setState(() => changed = value),
+      onSubmitted: (value) => setState(() => submitted = value),
+    ),
+    Text('Tapped: $tapped'), Text('Complete: $completed'),
+    Text('Changed: $changed'), Text('Submitted: $submitted'),
+    ElevatedButton(onPressed: () => controller.text = 'Reset', child: Text('Reset')),
+    ElevatedButton(onPressed: () => controller.clear(), child: Text('Clear')),
+  ])));
+}

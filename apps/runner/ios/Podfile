@@ -1,0 +1,56 @@
+platform :ios, '15.0'
+ENV['COCOAPODS_DISABLE_STATS'] = 'true'
+project 'Runner', { 'Debug' => :debug, 'Profile' => :release, 'Release' => :release }
+def flutter_root
+  configuration = File.expand_path(File.join('Flutter', 'Generated.xcconfig'), __dir__)
+  File.foreach(configuration) do |line|
+    value = line.match(/FLUTTER_ROOT\=(.*)/)
+    return value[1].strip if value
+  end
+  raise 'Flutter configuration missing. Run flutter pub get.'
+end
+require File.expand_path(File.join('packages', 'flutter_tools', 'bin', 'podhelper'), flutter_root)
+flutter_ios_podfile_setup
+target 'Runner' do
+  use_frameworks!
+  flutter_install_all_ios_pods File.dirname(File.realpath(__FILE__))
+end
+# permission_handler only compiles the permissions listed here, and every one that
+# is on needs its usage text in Runner/Info.plist. Turn one on together with its
+# text, or App Store review rejects the binary for a missing text (ITMS-90683).
+PERMISSION_MACROS = {
+  'PERMISSION_CAMERA' => 1,
+  'PERMISSION_MICROPHONE' => 1,
+  'PERMISSION_PHOTOS' => 1,
+  'PERMISSION_PHOTOS_ADD_ONLY' => 1,
+  'PERMISSION_LOCATION' => 0,
+  'PERMISSION_LOCATION_ALWAYS' => 0,
+  'PERMISSION_LOCATION_WHENINUSE' => 1,
+  'PERMISSION_NOTIFICATIONS' => 1,
+  'PERMISSION_SENSORS' => 1,
+  'PERMISSION_EVENTS' => 0,
+  'PERMISSION_EVENTS_FULL_ACCESS' => 0,
+  'PERMISSION_REMINDERS' => 0,
+  'PERMISSION_CONTACTS' => 1,
+  'PERMISSION_SPEECH_RECOGNIZER' => 1,
+  'PERMISSION_MEDIA_LIBRARY' => 0,
+  'PERMISSION_BLUETOOTH' => 1,
+  'PERMISSION_APP_TRACKING_TRANSPARENCY' => 0,
+  'PERMISSION_CRITICAL_ALERTS' => 0,
+  'PERMISSION_ASSISTANT' => 0,
+}.freeze
+
+post_install do |installer|
+  installer.pods_project.targets.each do |target|
+    flutter_additional_ios_build_settings(target)
+    target.build_configurations.each do |config|
+      config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
+      if target.name == 'permission_handler_apple'
+        config.build_settings['GCC_PREPROCESSOR_DEFINITIONS'] = [
+          '$(inherited)',
+          *PERMISSION_MACROS.map { |name, value| "#{name}=#{value}" },
+        ]
+      end
+    end
+  end
+end

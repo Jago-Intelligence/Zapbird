@@ -1,0 +1,51 @@
+import 'dart:typed_data';
+import 'package:dart_eval/dart_eval.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_eval/flutter_eval.dart';
+import 'root_capture.dart';
+
+final class ApplicationSession {
+  ApplicationSession._();
+  Runtime? _runtime;
+  RootCapture? _capture;
+  Widget? _root;
+  bool _closed = false;
+  Widget get root {
+    if (_closed || _runtime == null || _root == null)
+      throw StateError('Preview has no active root');
+    return _root!;
+  }
+
+  static ApplicationSession load(Uint8List bytes, String library) {
+    if (bytes.isEmpty || bytes.length > 1048576)
+      throw ArgumentError('Bytecode size');
+    final session = ApplicationSession._();
+    try {
+      final capture = RootCapture((root) {
+        if (session._root != null)
+          throw StateError('Only one startup root is supported');
+        session._root = root;
+      });
+      session._capture = capture;
+      final runtime = Runtime(ByteData.sublistView(Uint8List.fromList(bytes)))
+        ..addPlugin(const FlutterEvalPlugin())
+        ..addPlugin(capture);
+      session._runtime = runtime;
+      runtime.executeLib(library, 'main');
+      session.root;
+      return session;
+    } catch (_) {
+      session.close();
+      rethrow;
+    }
+  }
+
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    _capture?.close();
+    _root = null;
+    _capture = null;
+    _runtime = null;
+  }
+}

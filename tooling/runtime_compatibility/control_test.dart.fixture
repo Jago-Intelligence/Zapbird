@@ -1,0 +1,15 @@
+import 'package:flutter/material.dart';
+import 'package:zapbird_compatibility_probe/counter.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  testWidgets('ordinary Flutter counter renders and handles state', (
+    tester,
+  ) async {
+    await tester.pumpWidget(const CounterApp());
+    expect(find.text('Count: 0'), findsOneWidget);
+    await tester.tap(find.byType(ElevatedButton));
+    await tester.pump();
+    expect(find.text('Count: 1'), findsOneWidget);
+  });
+}

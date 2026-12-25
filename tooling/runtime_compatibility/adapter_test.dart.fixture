@@ -1,0 +1,110 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+import 'package:dart_eval/dart_eval.dart';
+import 'package:flutter/material.dart';
+import 'package:zapbird_compatibility_probe/adapter/application_host.dart';
+import 'package:zapbird_compatibility_probe/adapter/application_session.dart';
+import 'package:zapbird_compatibility_probe/adapter/root_capture.dart';
+import 'package:flutter_eval/flutter_eval.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+Uint8List compile(String source) {
+  final compiler = Compiler()
+    ..addPlugin(const FlutterEvalPlugin())
+    ..addPlugin(RootCapture((_) {}));
+  return Uint8List.fromList(
+    compiler.compile({
+      'demo': {'main.dart': source},
+    }).write(),
+  );
+}
+
+ApplicationSession load(String source) =>
+    ApplicationSession.load(compile(source), 'package:demo/main.dart');
+
+void main() {
+  testWidgets('ordinary main counter renders and increments through bytecode', (
+    tester,
+  ) async {
+    final session = load(File('lib/counter.dart').readAsStringSync());
+    await tester.pumpWidget(ApplicationHost(session: session));
+    expect(find.text('Count: 0'), findsOneWidget);
+    await tester.tap(find.byType(ElevatedButton));
+    await tester.pump();
+    expect(find.text('Count: 1'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    final messages = <String>[];
+    await runZoned(
+      () => tester.pumpWidget(const SizedBox()),
+      zoneSpecification: ZoneSpecification(
+        print: (_, _, _, message) => messages.add(message),
+      ),
+    );
+    expect(
+      messages.where((message) => message == 'Counter disposed'),
+      hasLength(1),
+    );
+    expect(() => session.root, throwsStateError);
+  });
+
+  testWidgets('replacement resets state and closes the old session', (
+    tester,
+  ) async {
+    final source = File('lib/counter.dart').readAsStringSync();
+    final first = load(source);
+    await tester.pumpWidget(ApplicationHost(session: first));
+    await tester.tap(find.byType(ElevatedButton));
+    await tester.pump();
+    final second = load(source.replaceAll('Count:', 'Updated:'));
+    await tester.pumpWidget(ApplicationHost(session: second));
+    expect(find.text('Updated: 0'), findsOneWidget);
+    expect(find.text('Count: 1'), findsNothing);
+    expect(() => first.root, throwsStateError);
+    await tester.tap(find.byType(ElevatedButton));
+    await tester.pump();
+    expect(find.text('Updated: 1'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.pumpWidget(const SizedBox());
+    second.close();
+  });
+
+  testWidgets('interpreted runApp does not replace the host screen', (
+    tester,
+  ) async {
+    await tester.pumpWidget(const MaterialApp(home: Text('Zapbird shell')));
+    final session = load(File('lib/counter.dart').readAsStringSync());
+    await tester.pump();
+    expect(find.text('Zapbird shell'), findsOneWidget);
+    expect(find.text('Count: 0'), findsNothing);
+    session.close();
+  });
+
+  test('sensitive host file access remains denied', () {
+    final bytes = compile(
+      "import 'dart:io'; void main() { File('pubspec.yaml').readAsStringSync(); }",
+    );
+    expect(
+      () => ApplicationSession.load(bytes, 'package:demo/main.dart'),
+      throwsA(
+        predicate(
+          (error) => error.toString().toLowerCase().contains('permission'),
+        ),
+      ),
+    );
+  });
+
+  test('missing and repeated startup roots fail closed', () {
+    expect(() => load('void main() {}'), throwsStateError);
+    expect(
+      () => load(
+        "import 'package:flutter/widgets.dart'; void main() {runApp(Text('A')); runApp(Text('B'));}",
+      ),
+      throwsA(anything),
+    );
+    expect(
+      () => ApplicationSession.load(Uint8List(0), 'package:demo/main.dart'),
+      throwsArgumentError,
+    );
+  });
+}

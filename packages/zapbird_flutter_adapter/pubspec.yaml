@@ -1,0 +1,19 @@
+name: zapbird_flutter_adapter
+version: 0.1.0
+publish_to: none
+resolution: workspace
+environment:
+  sdk: '>=3.11.5 <3.12.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_eval: 0.8.2+zapbird.4
+  dart_eval: 0.8.5
+  zapbird_protocol: 0.1.0
+  zapbird_runtime: 0.1.0
+dev_dependencies:
+  crypto: 3.0.7
+  zapbird_server: 0.1.0
+  zapbird_transport: 0.1.0
+  flutter_test:
+    sdk: flutter

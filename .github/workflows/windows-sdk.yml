@@ -1,0 +1,108 @@
+name: Windows SDK
+# Builds the Windows (x64) runner SDK from a Mac SDK archive. Start it from the
+# Actions tab with the Mac SDK archive and the Windows engine bundle, each as an
+# https link with its checksum. The bundle holds the Dart tools and the patched
+# engine built for Windows; it is made outside this repository (see
+# docs/sdk-build.md). This workflow checks both files, then packages the SDK as
+# build_windows_sdk.py describes.
+on:
+  workflow_dispatch:
+    inputs:
+      base_sdk_url:
+        description: The Mac SDK archive, as an https link or release:<tag>/<file> of this repository
+        required: true
+      base_sdk_sha256:
+        description: The archive's SHA-256
+        required: true
+      engine_bundle_url:
+        description: The Windows engine bundle (a .zip), as an https link
+        required: true
+      engine_bundle_sha256:
+        description: The bundle's SHA-256
+        required: true
+      version:
+        description: The SDK version, such as 0.5.0-patch6
+        required: true
+permissions:
+  contents: read
+env:
+  DEPOT_TOOLS_WIN_TOOLCHAIN: '0'
+jobs:
+  sdk:
+    runs-on: windows-2022
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - run: |
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.longpaths true
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          path: zapbird
+      - name: depot_tools
+        run: |
+          git clone --depth 1 https://chromium.googlesource.com/chromium/tools/depot_tools.git D:\depot_tools
+          "D:\depot_tools" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - name: Saved Dart sources
+        id: dartsrc
+        uses: actions/cache/restore@v4
+        with:
+          path: D:\dart
+          key: dart-sources-v1-c70f78e7d682c158c15ca0c26c729b3ccb932284
+      - name: Dart SDK sources at the pinned revision
+        if: steps.dartsrc.outputs.cache-hit != 'true'
+        run: |
+          New-Item -ItemType Directory D:\dart | Out-Null
+          Set-Location D:\dart
+          fetch --no-history dart
+          if ($LASTEXITCODE -ne 0) { throw 'fetch dart failed' }
+          git -C sdk fetch --depth 1 origin c70f78e7d682c158c15ca0c26c729b3ccb932284
+          git -C sdk checkout c70f78e7d682c158c15ca0c26c729b3ccb932284
+          gclient sync -D --no-history
+          if ($LASTEXITCODE -ne 0) { throw 'gclient sync failed' }
+      - name: Save the Dart sources
+        if: steps.dartsrc.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: D:\dart
+          key: dart-sources-v1-c70f78e7d682c158c15ca0c26c729b3ccb932284
+      - name: The Mac SDK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SDK: ${{ inputs.base_sdk_url }}
+        run: |
+          if ($env:BASE_SDK -match '^release:([^/]+)/(.+)$') {
+            gh release download $Matches[1] --repo '${{ github.repository }}' --pattern $Matches[2] --output D:\base-sdk.tar.gz
+            if ($LASTEXITCODE -ne 0) { throw 'Release download failed' }
+          } elseif ($env:BASE_SDK -match '^https://') {
+            Invoke-WebRequest -Uri $env:BASE_SDK -OutFile D:\base-sdk.tar.gz
+          } else {
+            throw 'base_sdk_url must be an https link or release:<tag>/<file>'
+          }
+          $actual = (Get-FileHash D:\base-sdk.tar.gz -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne '${{ inputs.base_sdk_sha256 }}'.ToLower()) { throw "Checksum mismatch: $actual" }
+      - name: The Windows engine bundle
+        env:
+          BUNDLE_URL: ${{ inputs.engine_bundle_url }}
+        run: |
+          if ($env:BUNDLE_URL -notmatch '^https://') { throw 'engine_bundle_url must be an https link' }
+          Invoke-WebRequest -Uri $env:BUNDLE_URL -OutFile D:\engine-bundle.zip
+          $actual = (Get-FileHash D:\engine-bundle.zip -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne '${{ inputs.engine_bundle_sha256 }}'.ToLower()) { throw "Checksum mismatch: $actual" }
+          Expand-Archive D:\engine-bundle.zip D:\bundle
+          Get-ChildItem D:\bundle
+      - name: Package the Windows SDK
+        run: |
+          python zapbird\tooling\build_windows_sdk.py --base-sdk D:\base-sdk.tar.gz --engine-bundle D:\bundle --dart-source D:\dart\sdk --output D:\out --version '${{ inputs.version }}'
+          if ($LASTEXITCODE -ne 0) { throw 'Packaging failed' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-sdk
+          path: |
+            D:\out\*.tar.gz
+            D:\out\*.sha256
+          retention-days: 14

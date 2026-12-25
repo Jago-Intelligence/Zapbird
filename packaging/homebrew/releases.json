@@ -1,0 +1,6 @@
+{
+  "macos-arm64": {
+    "url": "https://pub-8e7a72f4641f4f3691a843f412d19af4.r2.dev/cli/releases/4bfd84db2508/zapbird-macos-arm64",
+    "sha256": "4bfd84db25081b1baa7582aa2338f404b8fceaeada6beede1b0216317f511fb0"
+  }
+}

@@ -1,0 +1,21 @@
+name: zapbird_workspace
+publish_to: none
+environment:
+  sdk: '>=3.11.5 <3.12.0'
+workspace:
+  - third_party/dart_eval
+  - third_party/flutter_eval
+  - packages/zapbird_bundled
+  - packages/zapbird_flutter_adapter
+  - packages/zapbird_cli
+  - packages/zapbird_protocol
+  - packages/zapbird_runtime
+  - packages/zapbird_server
+  - packages/zapbird_transport
+  - apps/runner
+dev_dependencies:
+  analyzer: 8.4.1
+
+# permission_handler_android 14 needs Android Gradle Plugin 9; the runner builds with 8.11.
+dependency_overrides:
+  permission_handler_android: 13.0.1

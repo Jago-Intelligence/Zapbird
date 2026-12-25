@@ -1,0 +1,845 @@
+// The patch library: what a save that keeps the running app is made of.
+//
+// Shared by the module compiler and the resident compiler, which copy this file
+// next to themselves as patch_library.dart. It reads the front end's component
+// for the new sources and never changes it: everything it puts in the patch is
+// a copy, so the resident compiler's state stays as it was.
+//
+// A patch holds:
+//  * a replacement for each existing method whose body changed, as a static
+//    function `fgopatch$Owner$name` whose first parameter stands for `this`;
+//    the runtime swaps it in, so objects keep their fields;
+//  * every declaration added since the running build: new methods of existing
+//    classes as static functions, new top-level functions and variables, and
+//    new classes as copies. Patched code calls these instead of the originals,
+//    which the running build does not have;
+//  * new fields of existing classes, kept outside the objects by the runner,
+//    keyed by owner and name, so their values outlive the next save.
+//
+// Anything a patch cannot express is refused with a reason, and the save falls
+// back to a full reload.
+
+import 'package:kernel/ast.dart';
+import 'package:kernel/class_hierarchy.dart' show ClassHierarchy;
+import 'package:kernel/clone.dart'
+    show CloneVisitorNotMembers, CloneVisitorWithMembers;
+import 'package:kernel/core_types.dart' show CoreTypes;
+
+/// The exit code for a patch that cannot be expressed as replacement bodies.
+const unsupportedPatchExitCode = 66;
+
+/// The runner library that keeps the values of fields added to existing classes.
+final fieldsLibrary = Uri.parse('package:zapbird_runtime/patch_fields.dart');
+
+/// The name of the function that stands in for a replaced method.
+String patchName(String owner, String kind, String name) =>
+    'fgopatch\$$owner\$${kind == 'getter' ? 'get\$' : ''}$name';
+
+/// The name of the function that stands in for an added member.
+String addedName(String owner, String kind, String name) =>
+    'fgonew\$$owner\$${kind == 'getter' ? 'get\$' : kind == 'setter' ? 'set\$' : ''}$name';
+
+final class _Unsupported implements Exception {
+  _Unsupported(this.reason);
+  final String reason;
+}
+
+/// Replaces `this`, and refuses what a body outside its class cannot do.
+final class _Rebind extends Transformer {
+  _Rebind(this.self);
+  final VariableDeclaration self;
+  String? problem;
+
+  @override
+  TreeNode visitThisExpression(ThisExpression node) => VariableGet(self);
+  @override
+  TreeNode visitSuperMethodInvocation(SuperMethodInvocation node) {
+    problem = 'super call';
+    return node;
+  }
+
+  @override
+  TreeNode visitSuperPropertyGet(SuperPropertyGet node) {
+    problem = 'super call';
+    return node;
+  }
+
+  @override
+  TreeNode visitSuperPropertySet(SuperPropertySet node) {
+    problem = 'super call';
+    return node;
+  }
+}
+
+/// Points patched code at the patch's own copies of added declarations.
+final class _Retarget extends Transformer {
+  _Retarget(this.patch);
+  final _Patch patch;
+
+  Member? _member(Member member) => patch.members[member];
+  Class? _class(Class c) => patch.classes[c];
+
+  @override
+  DartType visitDartType(DartType node) => patch.type(node);
+
+  @override
+  Constant visitConstant(Constant node) => patch.constant(node);
+
+  @override
+  TreeNode visitInstanceInvocation(InstanceInvocation node) {
+    node.transformChildren(this);
+    final target = node.interfaceTarget;
+    final standIn = patch.instanceStandIns[target];
+    if (standIn != null) {
+      return StaticInvocation(
+        standIn,
+        Arguments(
+          [node.receiver, ...node.arguments.positional],
+          named: node.arguments.named,
+          types: node.arguments.types,
+        ),
+      )..fileOffset = node.fileOffset;
+    }
+    final copy = _member(target);
+    if (copy is Procedure) {
+      node.interfaceTarget = copy;
+      node.name = copy.name;
+    }
+    return node;
+  }
+
+  @override
+  TreeNode visitInstanceGet(InstanceGet node) {
+    node.transformChildren(this);
+    final target = node.interfaceTarget;
+    final getter = patch.instanceGetters[target];
+    if (getter != null) {
+      return StaticInvocation(getter, Arguments([node.receiver]))
+        ..fileOffset = node.fileOffset;
+    }
+    if (patch.instanceStandIns.containsKey(target)) {
+      throw _Unsupported('a tear-off of the new method ${target.name.text}');
+    }
+    final copy = _member(target);
+    if (copy != null) {
+      node.interfaceTarget = copy;
+      node.name = copy.name;
+    }
+    return node;
+  }
+
+  @override
+  TreeNode visitInstanceTearOff(InstanceTearOff node) {
+    node.transformChildren(this);
+    final target = node.interfaceTarget;
+    if (patch.instanceStandIns.containsKey(target)) {
+      throw _Unsupported('a tear-off of the new method ${target.name.text}');
+    }
+    final copy = _member(target);
+    if (copy is Procedure) {
+      node.interfaceTarget = copy;
+      node.name = copy.name;
+    }
+    return node;
+  }
+
+  @override
+  TreeNode visitInstanceSet(InstanceSet node) {
+    node.transformChildren(this);
+    final target = node.interfaceTarget;
+    final setter = patch.instanceSetters[target];
+    if (setter != null) {
+      return StaticInvocation(setter, Arguments([node.receiver, node.value]))
+        ..fileOffset = node.fileOffset;
+    }
+    final copy = _member(target);
+    if (copy != null) {
+      node.interfaceTarget = copy;
+      node.name = copy.name;
+    }
+    return node;
+  }
+
+  @override
+  TreeNode visitStaticInvocation(StaticInvocation node) {
+    node.transformChildren(this);
+    final copy = _member(node.target);
+    if (copy is Procedure) node.target = copy;
+    return node;
+  }
+
+  @override
+  TreeNode visitStaticGet(StaticGet node) {
+    node.transformChildren(this);
+    final copy = _member(node.target);
+    if (copy != null) node.target = copy;
+    return node;
+  }
+
+  @override
+  TreeNode visitStaticSet(StaticSet node) {
+    node.transformChildren(this);
+    final copy = _member(node.target);
+    if (copy != null) node.target = copy;
+    return node;
+  }
+
+  @override
+  TreeNode visitStaticTearOff(StaticTearOff node) {
+    node.transformChildren(this);
+    final copy = _member(node.target);
+    if (copy is Procedure) node.target = copy;
+    return node;
+  }
+
+  @override
+  TreeNode visitConstructorInvocation(ConstructorInvocation node) {
+    node.transformChildren(this);
+    final copy = _member(node.target);
+    if (copy is Constructor) node.target = copy;
+    return node;
+  }
+
+  @override
+  TreeNode visitConstructorTearOff(ConstructorTearOff node) {
+    node.transformChildren(this);
+    final copy = _member(node.target);
+    if (copy != null) node.target = copy;
+    return node;
+  }
+
+  @override
+  TreeNode visitRedirectingInitializer(RedirectingInitializer node) {
+    node.transformChildren(this);
+    final copy = _member(node.target);
+    if (copy is Constructor) node.target = copy;
+    return node;
+  }
+
+  @override
+  TreeNode visitFieldInitializer(FieldInitializer node) {
+    node.transformChildren(this);
+    final copy = _member(node.field);
+    if (copy is Field) node.field = copy;
+    return node;
+  }
+
+  @override
+  TreeNode visitSuperInitializer(SuperInitializer node) {
+    node.transformChildren(this);
+    final copy = _member(node.target);
+    if (copy is Constructor) node.target = copy;
+    return node;
+  }
+
+  @override
+  Supertype visitSupertype(Supertype node) {
+    final copy = _class(node.classNode);
+    return Supertype(copy ?? node.classNode, [
+      for (final t in node.typeArguments) patch.type(t),
+    ]);
+  }
+}
+
+/// Finds any reference to a declaration the running build does not have.
+final class _Leftovers extends RecursiveVisitor {
+  _Leftovers(this.patch);
+  final _Patch patch;
+  String? found;
+
+  void _check(Member? member) {
+    if (member != null && patch.isAdded(member)) {
+      found ??= member.name.text;
+    }
+  }
+
+  @override
+  void visitInstanceInvocation(InstanceInvocation node) {
+    _check(node.interfaceTarget);
+    super.visitInstanceInvocation(node);
+  }
+
+  @override
+  void visitInstanceGet(InstanceGet node) {
+    _check(node.interfaceTarget);
+    super.visitInstanceGet(node);
+  }
+
+  @override
+  void visitInstanceSet(InstanceSet node) {
+    _check(node.interfaceTarget);
+    super.visitInstanceSet(node);
+  }
+
+  @override
+  void visitInstanceTearOff(InstanceTearOff node) {
+    _check(node.interfaceTarget);
+    super.visitInstanceTearOff(node);
+  }
+
+  @override
+  void visitStaticInvocation(StaticInvocation node) {
+    _check(node.target);
+    super.visitStaticInvocation(node);
+  }
+
+  @override
+  void visitStaticGet(StaticGet node) {
+    _check(node.target);
+    super.visitStaticGet(node);
+  }
+
+  @override
+  void visitStaticSet(StaticSet node) {
+    _check(node.target);
+    super.visitStaticSet(node);
+  }
+
+  @override
+  void visitStaticTearOff(StaticTearOff node) {
+    _check(node.target);
+    super.visitStaticTearOff(node);
+  }
+
+  @override
+  void visitConstructorInvocation(ConstructorInvocation node) {
+    _check(node.target);
+    super.visitConstructorInvocation(node);
+  }
+
+  @override
+  void visitInterfaceType(InterfaceType node) {
+    if (patch.addedClasses.contains(node.classNode)) {
+      found ??= node.classNode.name;
+    }
+    super.visitInterfaceType(node);
+  }
+
+  @override
+  void visitConstantExpression(ConstantExpression node) {
+    final constant = node.constant;
+    if (constant is InstanceConstant &&
+        patch.addedClasses.contains(constant.classNode)) {
+      found ??= constant.classNode.name;
+    }
+    super.visitConstantExpression(node);
+  }
+}
+
+/// What a patch maps from the new sources to its own copies.
+final class _Patch {
+  _Patch(this.library);
+  final Library library;
+
+  /// Added members of existing classes, by the original, called instead.
+  final instanceStandIns = <Member, Procedure>{};
+  final instanceGetters = <Member, Procedure>{};
+  final instanceSetters = <Member, Procedure>{};
+
+  /// Every other added declaration, by the original, and its copy.
+  final members = <Member, Member>{};
+  final classes = <Class, Class>{};
+
+  /// Originals the running build does not have.
+  final addedClasses = <Class>{};
+  final addedMembers = <Member>{};
+
+  bool isAdded(Member member) =>
+      addedMembers.contains(member) ||
+      (member.enclosingClass != null &&
+          addedClasses.contains(member.enclosingClass));
+
+  DartType type(DartType type) {
+    switch (type) {
+      case InterfaceType():
+        final copy = classes[type.classNode];
+        final arguments = [for (final t in type.typeArguments) this.type(t)];
+        return InterfaceType(
+          copy ?? type.classNode,
+          type.declaredNullability,
+          arguments,
+        );
+      case FunctionType():
+        return FunctionType(
+          [for (final t in type.positionalParameters) this.type(t)],
+          this.type(type.returnType),
+          type.declaredNullability,
+          namedParameters: [
+            for (final n in type.namedParameters)
+              NamedType(n.name, this.type(n.type), isRequired: n.isRequired),
+          ],
+          typeParameters: type.typeParameters,
+          requiredParameterCount: type.requiredParameterCount,
+        );
+      case FutureOrType():
+        return FutureOrType(
+          this.type(type.typeArgument),
+          type.declaredNullability,
+        );
+      case RecordType():
+        return RecordType(
+          [for (final t in type.positional) this.type(t)],
+          [for (final n in type.named) NamedType(n.name, this.type(n.type))],
+          type.declaredNullability,
+        );
+      default:
+        return type;
+    }
+  }
+
+  Constant constant(Constant value) {
+    switch (value) {
+      case InstanceConstant():
+        final copy = classes[value.classNode];
+        return InstanceConstant(
+          (copy ?? value.classNode).reference,
+          [for (final t in value.typeArguments) type(t)],
+          {
+            for (final entry in value.fieldValues.entries)
+              // A field the class inherits, such as a widget's key, is not
+              // copied and stays the original.
+              (copy == null
+                      ? entry.key
+                      : (members[entry.key.asField] as Field?)
+                                ?.fieldReference ??
+                            entry.key):
+                  constant(entry.value),
+          },
+        );
+      case ListConstant():
+        return ListConstant(type(value.typeArgument), [
+          for (final e in value.entries) constant(e),
+        ]);
+      case SetConstant():
+        return SetConstant(type(value.typeArgument), [
+          for (final e in value.entries) constant(e),
+        ]);
+      case MapConstant():
+        return MapConstant(type(value.keyType), type(value.valueType), [
+          for (final e in value.entries)
+            ConstantMapEntry(constant(e.key), constant(e.value)),
+        ]);
+      case TypeLiteralConstant():
+        return TypeLiteralConstant(type(value.type));
+      case StaticTearOffConstant():
+        final copy = members[value.target];
+        if (copy is Procedure) return StaticTearOffConstant(copy);
+        if (isAdded(value.target)) {
+          throw _Unsupported('a constant tear-off of ${value.target.name.text}');
+        }
+        return value;
+      default:
+        return value;
+    }
+  }
+}
+
+Library _findLibrary(List<Library> app, String uri) {
+  final wanted = Uri.parse(uri).replace(fragment: '');
+  for (final library in app) {
+    if (library.importUri.replace(fragment: '') == wanted) return library;
+  }
+  throw _Unsupported('no library $uri');
+}
+
+Class _findClass(Library library, String name) {
+  for (final c in library.classes) {
+    if (c.name == name) return c;
+  }
+  throw _Unsupported('no class $name');
+}
+
+bool _matches(Member m, String name, String kind) {
+  if (m.name.text != name) return false;
+  if (m is Field) return kind == 'field' || kind == 'variable';
+  if (m is! Procedure) return false;
+  return switch (kind) {
+    'getter' => m.kind == ProcedureKind.Getter,
+    'setter' => m.kind == ProcedureKind.Setter,
+    _ => m.kind == ProcedureKind.Method,
+  };
+}
+
+Member _findMember(Library library, String owner, String name, String kind) {
+  final Iterable<Member> candidates = owner.isEmpty
+      ? [...library.procedures, ...library.fields]
+      : [
+          ..._findClass(library, owner).procedures,
+          ..._findClass(library, owner).fields,
+        ];
+  for (final m in candidates) {
+    if (_matches(m, name, kind)) return m;
+  }
+  throw _Unsupported('no member ${owner.isEmpty ? '' : '$owner.'}$name');
+}
+
+/// A static function for [function], with `this` turned into a first parameter
+/// typed as [owner] when [owner] is given.
+FunctionNode _detach(FunctionNode function, Class? owner, String label) {
+  final copy = CloneVisitorNotMembers().clone(function);
+  if (owner == null) return copy;
+  if (owner.typeParameters.isNotEmpty) {
+    throw _Unsupported('generic class ${owner.name}');
+  }
+  final self = VariableDeclaration(
+    'self',
+    type: InterfaceType(owner, Nullability.nonNullable),
+  );
+  final rebind = _Rebind(self);
+  copy.body = copy.body?.accept(rebind) as Statement?;
+  copy.body?.parent = copy;
+  if (rebind.problem != null) {
+    throw _Unsupported('${rebind.problem} in $label');
+  }
+  copy.positionalParameters.insert(0, self);
+  self.parent = copy;
+  copy.requiredParameterCount += 1;
+  return copy;
+}
+
+/// Refuses an added member that a supertype already declares: the framework
+/// would call the original, so the new code would never run.
+void _refuseOverride(
+  ClassHierarchy? hierarchy,
+  Class owner,
+  Member member,
+) {
+  if (hierarchy == null) return;
+  final setter = member is Procedure && member.isSetter;
+  final supertypes = [
+    if (owner.supertype != null) owner.supertype!,
+    if (owner.mixedInType != null) owner.mixedInType!,
+    ...owner.implementedTypes,
+  ];
+  for (final supertype in supertypes) {
+    final found = hierarchy.getInterfaceMember(
+      supertype.classNode,
+      member.name,
+      setter: setter,
+    );
+    if (found != null) {
+      throw _Unsupported(
+        'the new ${owner.name}.${member.name.text} overrides ${found.enclosingClass?.name}',
+      );
+    }
+  }
+}
+
+/// Copies [original] into the patch library under the same name.
+Class _copyClass(Class original, Library into, _Patch patch) {
+  if (original.typeParameters.isNotEmpty) {
+    throw _Unsupported('the new generic class ${original.name}');
+  }
+  if (original.isEnum || original.isMixinDeclaration) {
+    throw _Unsupported('the new ${original.isEnum ? 'enum' : 'mixin'} ${original.name}');
+  }
+  final superclass = original.superclass;
+  if (superclass != null && superclass.isAnonymousMixin) {
+    throw _Unsupported('the new class ${original.name} uses a mixin');
+  }
+  final copy = Class(
+    name: original.name,
+    isAbstract: original.isAbstract,
+    fileUri: original.fileUri,
+  )..fileOffset = original.fileOffset;
+  into.addClass(copy);
+  patch.classes[original] = copy;
+  return copy;
+}
+
+void _fillClass(Class original, Class copy, _Patch patch, _Retarget retarget) {
+  copy.supertype = original.supertype == null
+      ? null
+      : retarget.visitSupertype(original.supertype!);
+  copy.implementedTypes = [
+    for (final t in original.implementedTypes) retarget.visitSupertype(t),
+  ];
+  for (final p in original.procedures) {
+    if (p.isRedirectingFactory) {
+      throw _Unsupported('a redirecting factory in ${original.name}');
+    }
+  }
+}
+
+/// Builds the patch library for [specs] and adds it to [component], or reports
+/// why the save cannot be a patch and returns null.
+///
+/// A spec names a library, an owner (empty for top-level) and a member, with a
+/// kind: `method`, `getter`, `setter` or `function` for a body that changed;
+/// `add-method`, `add-getter`, `add-setter`, `add-function`, `add-field`,
+/// `add-variable` or `add-class` for a declaration added since the running
+/// build. [hierarchy] and [coreTypes] are needed for added declarations.
+Library? buildPatchLibrary(
+  Component component,
+  List<Library> app,
+  List<Object?> specs,
+  String patchId,
+  void Function(String) problem, {
+  ClassHierarchy? hierarchy,
+  CoreTypes? coreTypes,
+  Iterable<Library> hostLibraries = const [],
+}) {
+  final library = Library(
+    Uri.parse('package:zapbird_patch/patch.dart').replace(fragment: patchId),
+    fileUri: app.first.fileUri,
+  );
+  final patch = _Patch(library);
+  final retarget = _Retarget(patch);
+  try {
+    final parsed = [for (final raw in specs) (raw as Map).cast<String, String>()];
+    final added = parsed.where((s) => s['kind']!.startsWith('add-')).toList();
+    final replaced = parsed.where((s) => !s['kind']!.startsWith('add-')).toList();
+
+    // First every added declaration is known, so that each copy can point at
+    // the others.
+    final copiedClasses = <Class, Class>{};
+    for (final spec in added.where((s) => s['kind'] == 'add-class')) {
+      final source = _findLibrary(app, spec['library']!);
+      final original = _findClass(source, spec['name']!);
+      patch.addedClasses.add(original);
+      copiedClasses[original] = _copyClass(original, library, patch);
+    }
+    Procedure? fieldRead;
+    Procedure? fieldWrite;
+    for (final spec in added.where((s) => s['kind'] != 'add-class')) {
+      final source = _findLibrary(app, spec['library']!);
+      final owner = spec['owner']!;
+      final kind = spec['kind']!.substring(4);
+      final original = _findMember(source, owner, spec['name']!, kind);
+      patch.addedMembers.add(original);
+      final ownerClass = owner.isEmpty ? null : _findClass(source, owner);
+      final isInstance = ownerClass != null && !original.isInstanceMember == false;
+      if (ownerClass != null && original.isInstanceMember) {
+        _refuseOverride(hierarchy, ownerClass, original);
+      }
+      if (original is Field) {
+        if (ownerClass != null && original.isInstanceMember) {
+          // Kept by the runner, keyed by where it was declared.
+          if (fieldRead == null) {
+            // The runner's host has it; the project need not import it.
+            final support = [
+              ...component.libraries,
+              ...hostLibraries,
+            ].where((l) => l.importUri.replace(fragment: '') == fieldsLibrary).toList();
+            if (support.isEmpty) {
+              // Loaded with the host, though nothing the project imports
+              // reaches it.
+              final node = component.root
+                  .getChildFromUri(fieldsLibrary)
+                  .reference
+                  .node;
+              if (node is Library) support.add(node);
+            }
+            if (support.isEmpty) {
+              throw _Unsupported('new fields need a newer Zapbird runner');
+            }
+            for (final p in support.first.procedures) {
+              if (p.name.text == 'readPatchField') fieldRead = p;
+              if (p.name.text == 'writePatchField') fieldWrite = p;
+            }
+            if (fieldRead == null || fieldWrite == null) {
+              throw _Unsupported('new fields need a newer Zapbird runner');
+            }
+          }
+          // A field given a new value is kept apart from its earlier ones.
+          final stamp = spec['stamp'];
+          final key =
+              '${spec['library']}#$owner.${original.name.text}'
+              '${stamp == null ? '' : '@$stamp'}';
+          final type = original.type;
+          final Expression initial;
+          if (original.initializer != null) {
+            initial = CloneVisitorNotMembers().clone(original.initializer!);
+          } else if (type.nullability == Nullability.nullable) {
+            initial = NullLiteral();
+          } else {
+            throw _Unsupported(
+              'the new field $owner.${original.name.text} has no starting value',
+            );
+          }
+          final self = VariableDeclaration(
+            'self',
+            type: InterfaceType(ownerClass, Nullability.nonNullable),
+          );
+          final getter = Procedure(
+            Name(addedName(owner, 'getter', original.name.text), library),
+            ProcedureKind.Method,
+            FunctionNode(
+              ReturnStatement(
+                StaticInvocation(
+                  fieldRead,
+                  Arguments(
+                    [
+                      VariableGet(self),
+                      StringLiteral(key),
+                      FunctionExpression(
+                        FunctionNode(ReturnStatement(initial), returnType: type),
+                      ),
+                    ],
+                    types: [type],
+                  ),
+                ),
+              ),
+              positionalParameters: [self],
+              returnType: type,
+            ),
+            isStatic: true,
+            fileUri: original.fileUri,
+          );
+          library.addProcedure(getter);
+          patch.instanceGetters[original] = getter;
+          if (original.hasSetter) {
+            final target = VariableDeclaration(
+              'self',
+              type: InterfaceType(ownerClass, Nullability.nonNullable),
+            );
+            final value = VariableDeclaration('value', type: type);
+            final setter = Procedure(
+              Name(addedName(owner, 'setter', original.name.text), library),
+              ProcedureKind.Method,
+              FunctionNode(
+                ReturnStatement(
+                  StaticInvocation(
+                    fieldWrite!,
+                    Arguments(
+                      [VariableGet(target), StringLiteral(key), VariableGet(value)],
+                      types: [type],
+                    ),
+                  ),
+                ),
+                positionalParameters: [target, value],
+                returnType: type,
+              ),
+              isStatic: true,
+              fileUri: original.fileUri,
+            );
+            library.addProcedure(setter);
+            patch.instanceSetters[original] = setter;
+          }
+        } else {
+          // A top-level or static variable starts again with each save.
+          final copy = CloneVisitorWithMembers().cloneField(
+            original,
+            null,
+            null,
+            null,
+          )..name = Name(addedName(owner, 'field', original.name.text), library);
+          copy.isStatic = true;
+          library.addField(copy);
+          patch.members[original] = copy;
+        }
+        continue;
+      }
+      final procedure = original as Procedure;
+      if (ownerClass != null && procedure.isInstanceMember) {
+        final standIn = Procedure(
+          Name(addedName(owner, kind, procedure.name.text), library),
+          ProcedureKind.Method,
+          _detach(procedure.function, ownerClass, '$owner.${procedure.name.text}'),
+          isStatic: true,
+          fileUri: procedure.fileUri,
+        );
+        library.addProcedure(standIn);
+        if (kind == 'getter') {
+          patch.instanceGetters[procedure] = standIn;
+        } else if (kind == 'setter') {
+          patch.instanceSetters[procedure] = standIn;
+        } else {
+          patch.instanceStandIns[procedure] = standIn;
+        }
+      } else {
+        final copy = Procedure(
+          Name(addedName(owner, kind, procedure.name.text), library),
+          procedure.kind,
+          _detach(procedure.function, null, procedure.name.text),
+          isStatic: true,
+          fileUri: procedure.fileUri,
+        );
+        library.addProcedure(copy);
+        patch.members[procedure] = copy;
+      }
+      if (isInstance && kind == 'setter') {
+        // A setter's stand-in returns nothing a caller could use.
+      }
+    }
+    // The members of copied classes, as copies of their own.
+    for (final entry in copiedClasses.entries) {
+      final original = entry.key;
+      final copy = entry.value;
+      final cloner = CloneVisitorWithMembers();
+      for (final f in original.fields) {
+        final c = cloner.cloneField(f, null, null, null);
+        copy.addField(c);
+        patch.members[f] = c;
+      }
+      for (final ctor in original.constructors) {
+        final c = cloner.cloneConstructor(ctor, null);
+        copy.addConstructor(c);
+        patch.members[ctor] = c;
+      }
+      for (final p in original.procedures) {
+        final c = cloner.cloneProcedure(p, null);
+        copy.addProcedure(c);
+        patch.members[p] = c;
+      }
+    }
+    for (final entry in copiedClasses.entries) {
+      _fillClass(entry.key, entry.value, patch, retarget);
+    }
+
+    // The replacements of changed bodies.
+    for (final spec in replaced) {
+      final source = _findLibrary(app, spec['library']!);
+      final owner = spec['owner']!;
+      final name = spec['name']!;
+      final kind = spec['kind']!;
+      final cls = owner.isEmpty ? null : _findClass(source, owner);
+      final target = _findMember(source, owner, name, kind == 'function' ? 'method' : kind);
+      if (target is! Procedure || target.isAbstract || target.isExternal) {
+        throw _Unsupported('no body for $owner.$name');
+      }
+      final instance = cls != null && !target.isStatic;
+      library.addProcedure(Procedure(
+        Name(patchName(owner, kind, name), library),
+        ProcedureKind.Method,
+        _detach(target.function, instance ? cls : null, '$owner.$name'),
+        isStatic: true,
+        fileUri: target.fileUri,
+      ));
+    }
+
+    // Everything in the patch now calls the patch's copies.
+    for (final p in library.procedures) {
+      p.function.transformChildren(retarget);
+    }
+    for (final f in library.fields) {
+      f.transformChildren(retarget);
+    }
+    for (final c in copiedClasses.values) {
+      for (final m in [...c.fields, ...c.constructors, ...c.procedures]) {
+        m.transformChildren(retarget);
+      }
+    }
+    final leftovers = _Leftovers(patch);
+    library.accept(leftovers);
+    if (leftovers.found != null) {
+      throw _Unsupported('${leftovers.found} is new and could not be carried over');
+    }
+  } on _Unsupported catch (error) {
+    problem(error.reason);
+    return null;
+  }
+  final entry = Procedure(
+    Name('fgoPatchEntry', library),
+    ProcedureKind.Method,
+    FunctionNode(ReturnStatement(NullLiteral()), returnType: const NullType()),
+    isStatic: true,
+    fileUri: app.first.fileUri,
+  );
+  library.addProcedure(entry);
+  component.libraries.add(library);
+  library.parent = component;
+  component.computeCanonicalNamesForLibrary(library);
+  component.setMainMethodAndMode(entry.reference, true);
+  return library;
+}

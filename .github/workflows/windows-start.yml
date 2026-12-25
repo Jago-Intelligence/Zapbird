@@ -1,0 +1,86 @@
+name: Windows start
+# Starts a real project on Windows with the published SDK and shows how long
+# each step of the first build takes.
+on:
+  workflow_dispatch:
+    inputs:
+      build:
+        description: Install the SDK of this runner build first. Empty lets start get the newest one, as on a new computer
+        required: false
+        default: 09e4d4e8c820
+      project_flutter:
+        description: Another Flutter version for the project, such as any for the newest. Empty uses 3.41.7
+        required: false
+        default: ''
+permissions:
+  contents: read
+jobs:
+  start:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.41.7
+      - run: flutter pub get
+      - run: dart compile exe packages/zapbird_cli/bin/zapbird.dart -o zapbird.exe
+      - name: Install the SDK
+        if: ${{ inputs.build != '' }}
+        run: .\zapbird.exe sdk install --build ${{ inputs.build }}
+      - uses: subosito/flutter-action@v2
+        if: ${{ inputs.project_flutter != '' }}
+        with:
+          channel: stable
+          flutter-version: ${{ inputs.project_flutter }}
+      - name: A new project
+        run: |
+          cd $env:RUNNER_TEMP
+          flutter --version
+          flutter create demoapp
+          cd demoapp
+          (Get-Content pubspec.yaml) -replace '^  sdk: .*$', '  sdk: ^3.11.0' | Set-Content pubspec.yaml
+          flutter pub get
+      - name: Time the commands
+        run: |
+          cd (Join-Path $env:RUNNER_TEMP 'demoapp')
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'zapbird.exe'
+          foreach ($c in @('--version', 'versions', 'sdk list', 'doctor', 'doctor')) {
+            $t = Measure-Command { & $exe @($c -split ' ') 2>&1 | Out-Null }
+            "{0,-12} {1,6} ms" -f $c, [int]$t.TotalMilliseconds
+          }
+      - name: Start it
+        env:
+          ZAPBIRD_TRACE: '1'
+        run: |
+          $exe = Join-Path $env:GITHUB_WORKSPACE 'zapbird.exe'
+          cd (Join-Path $env:RUNNER_TEMP 'demoapp')
+          $line = "(ping -n 900 127.0.0.1 >nul) | `"$exe`" start --host 127.0.0.1 --verbose --show-link > start.log 2>&1"
+          $server = Start-Process -FilePath cmd -ArgumentList '/c', $line -PassThru -NoNewWindow
+          $clock = [Diagnostics.Stopwatch]::StartNew()
+          $link = $null
+          while ($clock.Elapsed.TotalSeconds -lt 600 -and -not $link) {
+            Start-Sleep -Milliseconds 500
+            if (Test-Path start.log) {
+              $m = Select-String -Path start.log -Pattern 'Pairing link: (\S+)' -ErrorAction SilentlyContinue | Select-Object -Last 1
+              if ($m) { $link = $m.Matches[0].Groups[1].Value }
+            }
+            if ($server.HasExited) { break }
+          }
+          "QR code shown after $([math]::Round($clock.Elapsed.TotalSeconds, 1)) s"
+          $done = $true
+          $phone = 1
+          if ($link) {
+            Push-Location (Join-Path $env:GITHUB_WORKSPACE 'packages\zapbird_server')
+            dart run tool/phone_check.dart $link (Join-Path $env:RUNNER_TEMP 'demoapp')
+            $phone = $LASTEXITCODE
+            Pop-Location
+          } else { 'No pairing link was printed.' }
+          Get-Content start.log | Where-Object { $_ -notmatch '[▀-▟]' -and $_.Trim() -ne '' }
+          Start-Sleep -Seconds 4
+          taskkill /F /T /PID $server.Id 2>$null
+          if (-not $done -or $phone -ne 0) { exit 1 }
+          exit 0

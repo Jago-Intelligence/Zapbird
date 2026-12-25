@@ -1,0 +1,114 @@
+import 'dart:typed_data';
+
+import 'package:dynamic_modules/dynamic_modules.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+void main() {
+  if (!const bool.fromEnvironment('dart.vm.product')) {
+    throw StateError('This probe requires release mode');
+  }
+  runApp(const MaterialApp(home: ReleaseProbe()));
+}
+
+class ReleaseProbe extends StatefulWidget {
+  const ReleaseProbe({super.key});
+
+  @override
+  State<ReleaseProbe> createState() => _ReleaseProbeState();
+}
+
+class _ReleaseProbeState extends State<ReleaseProbe> {
+  static const _channel = MethodChannel('dev.zapbird.releaseProbe');
+  Widget? _preview;
+  String _status = 'Import a trusted local test payload.';
+  bool _busy = false;
+  final List<String> _events = [];
+
+  void _record(String event) {
+    if (!mounted || event.endsWith(':timer') || event.endsWith(':stream'))
+      return;
+    _events.add(event);
+    if (_events.length > 32) _events.removeAt(0);
+  }
+
+  Future<void> _import() async {
+    setState(() => _busy = true);
+    try {
+      final bytes = await _channel.invokeMethod<Uint8List>('importBytecode');
+      if (bytes == null || !mounted) return;
+      if (bytes.isEmpty || bytes.length > 8 * 1024 * 1024) {
+        throw StateError('Payload must contain 1 byte to 8 MiB');
+      }
+      final entry = await loadModuleFromBytes(bytes);
+      if (entry == 'zapbird:application-started') return;
+      final Widget next;
+      if (entry is Widget) {
+        next = entry;
+      } else if (entry is Widget Function(void Function(String))) {
+        next = entry(_record);
+      } else {
+        throw StateError('Unexpected module entrypoint');
+      }
+      setState(() {
+        _preview = next;
+        _status = 'Imported ${bytes.length} bytes in release mode.';
+      });
+    } catch (error) {
+      if (mounted) {
+        setState(() => _status = 'Import failed: $error');
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('Zapbird release probe')),
+    body: Column(
+      children: [
+        Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text('Research build · trusted owner files only'),
+              Text(_status, key: const ValueKey('status')),
+              Wrap(
+                spacing: 12,
+                children: [
+                  FilledButton(
+                    onPressed: _busy ? null : _import,
+                    child: const Text('Import bytecode'),
+                  ),
+                  TextButton(
+                    onPressed: () => setState(() {
+                      _preview = null;
+                      _status = 'Preview removed. Import a new module.';
+                    }),
+                    child: const Text('Clear preview'),
+                  ),
+                  TextButton(
+                    onPressed: () => showDialog<void>(
+                      context: context,
+                      builder: (_) => AlertDialog(
+                        title: const Text('Recent lifecycle events'),
+                        content: SingleChildScrollView(
+                          child: Text(_events.join('\n')),
+                        ),
+                      ),
+                    ),
+                    child: const Text('Events'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const Divider(height: 1),
+        Expanded(child: _preview ?? const Center(child: Text('No preview'))),
+      ],
+    ),
+  );
+}

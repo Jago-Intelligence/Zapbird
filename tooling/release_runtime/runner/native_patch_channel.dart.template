@@ -1,0 +1,83 @@
+// Binds EnginePatchChannel to the isolated VM's method patch natives. It is a
+// template because package:dynamic_modules exists only in the custom SDK.
+import 'dart:typed_data';
+
+import 'package:dynamic_modules/dynamic_modules.dart' as modules;
+import 'package:zapbird_protocol/zapbird_protocol.dart';
+import 'package:zapbird_runtime/zapbird_runtime.dart';
+
+base class NativePatchChannel implements EnginePatchChannel {
+  @override
+  Set<String> get features => const {
+    PatchFeature.literalReturn,
+    PatchFeature.constTextReturn,
+    PatchFeature.generalBody,
+    PatchFeature.closure,
+    PatchFeature.asynchronous,
+  };
+
+  // The VM refuses to load a library twice, so the same bytes give the same
+  // handle. Handles are bounded by the runner's module load budget.
+  final _byDigest = <String, int>{};
+  final _names = <String>[];
+
+  /// Module id to the module whose classes the running objects came from.
+  final _roots = <String, String>{};
+
+  @override
+  Future<int> loadModule(Uint8List module) async {
+    final digest = (StreamingDigest()..add(module)).close();
+    final known = _byDigest[digest];
+    if (known != null) return known;
+    final id = modules.patchLoadModule(module);
+    _names.add(id);
+    return _byDigest[digest] = _names.length - 1;
+  }
+
+  @override
+  Future<String> moduleName(int module) async => _names[module];
+
+  List<String> _specs(List<PatchMember> members) => List<String>.unmodifiable([
+    for (final m in members)
+      '${m.library}\u0001${m.owner}\u0001${m.kind.name}\u0001${m.name}\u0001'
+      '${m.features.contains(PatchFeature.generalBody) ? 'general' : 'literal'}',
+  ]);
+
+  String _root(String base) => _roots[base] ?? base;
+
+  @override
+  Future<List<String>> validate(
+    int module,
+    List<PatchMember> members, {
+    required String base,
+  }) async => validateNow(module, members, base: base);
+
+  /// [validate] without a gap, for callers that must stay on the same stack.
+  List<String> validateNow(
+    int module,
+    List<PatchMember> members, {
+    required String base,
+  }) => [
+    for (final problem in modules.patchValidate(
+      _root(base),
+      _names[module],
+      _specs(members),
+    ))
+      problem! as String,
+  ];
+
+  @override
+  Future<int> apply(
+    int module,
+    List<PatchMember> members, {
+    required String base,
+  }) async {
+    final root = _root(base);
+    final token = modules.patchApply(root, _names[module], _specs(members));
+    _roots[_names[module]] = root;
+    return token;
+  }
+
+  @override
+  Future<void> revert(int token) async => modules.patchRevert(token);
+}

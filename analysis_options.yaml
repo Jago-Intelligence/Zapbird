@@ -1,0 +1,21 @@
+analyzer:
+  exclude:
+    - experiments/**
+    - third_party/**
+    # Its own app, outside the workspace, analysed from its own folder.
+    - examples/demoapp/**
+    # A package of its own, outside the workspace, tested from its own folder.
+    - tests/stateful_patch/**
+  language:
+    strict-casts: true
+    strict-inference: true
+    strict-raw-types: true
+linter:
+  rules:
+    - avoid_dynamic_calls
+    - avoid_print
+    - cancel_subscriptions
+    - close_sinks
+    - depend_on_referenced_packages
+    - directives_ordering
+    - unawaited_futures

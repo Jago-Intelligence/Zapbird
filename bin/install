@@ -1,0 +1,21 @@
+#!/bin/sh
+# Puts zapbird on your PATH. Run it once from anywhere:
+#   sh bin/install
+set -eu
+source=$0
+repo_dir=$(CDPATH= cd -- "$(dirname -- "$source")/.." && pwd)
+target=${ZAPBIRD_BIN:-$HOME/.zapbird/bin}
+mkdir -p "$target"
+cd "$repo_dir"
+echo "Building zapbird..."
+# flutter fetches the Flutter packages a fresh SDK does not have yet.
+if command -v flutter >/dev/null 2>&1; then flutter pub get >/dev/null; else dart pub get >/dev/null; fi
+dart compile exe packages/zapbird_cli/bin/zapbird.dart -o "$target/zapbird" >/dev/null
+echo "Installed $target/zapbird"
+case ":$PATH:" in
+  *":$target:"*) echo "It is already on your PATH. Try: zapbird --version" ;;
+  *)
+    echo "Add it to your PATH, then open a new terminal:"
+    echo "  echo 'export PATH=\"$target:\$PATH\"' >> ~/.zshrc"
+    ;;
+esac

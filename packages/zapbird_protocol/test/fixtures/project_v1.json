@@ -1,0 +1,6 @@
+{
+  "schemaVersion": 1,
+  "name": "hello_preview",
+  "entrypoint": "lib/main.dart",
+  "capabilities": []
+}

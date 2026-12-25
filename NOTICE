@@ -1,0 +1,9 @@
+Zapbird
+Copyright 2025-2026 JAGO INTELLIGENCE and the Zapbird contributors
+
+This product includes software developed by others. Copies of their licences
+are in third_party/ (dart_eval, flutter_eval) and in the packages the runner
+bundles; the runner shows them under Settings, Licences.
+
+The names "Zapbird" and "Zapbird" and the Zapbird logo are not covered by
+the Apache License. See TRADEMARKS.md.

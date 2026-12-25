@@ -1,0 +1,15 @@
+{
+  "version": "0.2.1",
+  "description": "Run and hot reload Flutter apps on a real phone without building them",
+  "homepage": "https://get.zapbird.dev",
+  "license": "Apache-2.0",
+  "depends": "main/openssl",
+  "architecture": {
+    "64bit": {
+      "url": "https://get.zapbird.dev/cli/releases/a47d1e50de44/zapbird-windows-x64.exe#/zapbird.exe",
+      "hash": "a47d1e50de44fcafa19c5dc17d6573c9f68c4371afc70fe9e6507a6613d65585"
+    }
+  },
+  "bin": "zapbird.exe",
+  "notes": "Install the runner SDK for this computer: zapbird sdk install"
+}

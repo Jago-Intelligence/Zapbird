@@ -1,0 +1,71 @@
+name: Windows
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install pinned Flutter SDK
+        env:
+          FLUTTER_SUPPRESS_ANALYTICS: 'true'
+        run: |
+          git clone --branch 3.41.7 --depth 1 https://github.com/flutter/flutter.git "$env:RUNNER_TEMP\flutter"
+          $revision = git -C "$env:RUNNER_TEMP\flutter" rev-parse HEAD
+          if ($revision -ne 'cc0734ac716fbb8b90f3f9db8020958b1553afa7') { throw "Unexpected Flutter revision $revision" }
+          "$env:RUNNER_TEMP\flutter\bin" | Out-File -Append -Encoding utf8 $env:GITHUB_PATH
+      - run: flutter config --no-analytics
+      # flutter, not dart: it fetches the Flutter packages (sky_engine) a fresh
+      # SDK does not have yet.
+      - run: flutter pub get
+      - name: OpenSSL from Git for Windows
+        run: |
+          openssl version
+          if ($LASTEXITCODE -ne 0) { throw 'OpenSSL is missing' }
+      - name: Protocol
+        working-directory: packages/zapbird_protocol
+        run: dart test
+      - name: Transport
+        working-directory: packages/zapbird_transport
+        run: dart test
+      - name: Runtime
+        working-directory: packages/zapbird_runtime
+        run: dart test
+      - name: Server
+        working-directory: packages/zapbird_server
+        env:
+          ZAPBIRD_HOME: ${{ runner.temp }}\zapbird-home
+        run: dart test
+      - name: Command line
+        working-directory: packages/zapbird_cli
+        env:
+          ZAPBIRD_HOME: ${{ runner.temp }}\zapbird-home
+        run: dart test
+      - name: Install zapbird with the PowerShell installer
+        env:
+          ZAPBIRD_BIN: ${{ runner.temp }}\zapbird-bin
+        run: |
+          powershell -ExecutionPolicy Bypass -File bin\install.ps1
+          & "$env:ZAPBIRD_BIN\zapbird.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'zapbird did not run' }
+      - name: Create a project and check its store settings
+        env:
+          ZAPBIRD_HOME: ${{ runner.temp }}\zapbird-home
+        run: |
+          $fg = "$env:RUNNER_TEMP\zapbird-bin\zapbird.exe"
+          Set-Location $env:RUNNER_TEMP
+          & $fg create windows_app --org dev.zapbird
+          if ($LASTEXITCODE -ne 0) { throw 'zapbird create failed' }
+          Set-Location windows_app
+          & $fg config apply
+          if ($LASTEXITCODE -ne 0) { throw 'config apply failed' }
+          & $fg config check
+          if ($LASTEXITCODE -ne 0) { throw 'config check failed' }

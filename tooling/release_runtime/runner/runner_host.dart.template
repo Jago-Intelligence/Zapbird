@@ -1,0 +1,95 @@
+
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:dynamic_modules/dynamic_modules.dart';
+import 'package:flutter/services.dart' show rootBundle;
+import 'package:flutter/widgets.dart';
+import 'package:zapbird_runner/app/appearance_store.dart';
+import 'package:zapbird_runner/app/branding.dart';
+import 'package:zapbird_runner/app/runner_app.dart';
+import 'package:zapbird_runner/bytecode/bytecode_environment.dart';
+import 'package:zapbird_runner/bytecode/project_log.dart';
+import 'package:zapbird_runner/bytecode/project_lifetime.dart';
+import 'package:zapbird_runner/bytecode/runner_binding.dart';
+import 'package:zapbird_runtime/zapbird_runtime.dart';
+import 'native_patch_channel.dart';
+import 'runner_plugins.dart';
+
+/// A module loaded by the interpreter. Nothing is unloaded: the interpreter has
+/// no unload yet, so a replaced module simply stops being used.
+final class _InterpretedModule implements BytecodeModule {
+  _InterpretedModule(this.entry, this.lifetime);
+  final ProjectLifetime lifetime;
+  @override
+  Object? entry;
+  @override
+  Future<void> dispose() async {
+    lifetime.dispose();
+    entry = null;
+  }
+}
+
+/// Loads project bytecode with the interpreter built into this engine.
+///
+/// A project normally starts by calling `runApp`, which would replace the runner.
+/// The runner's binding hands that widget over instead, and the runner shows it
+/// on its project screen, so it keeps running and can receive the next update.
+final class _DynamicModulesLoader implements BytecodeLoader {
+  const _DynamicModulesLoader();
+  @override
+  Future<BytecodeModule> load(Uint8List bytes) async {
+    final project = await RunnerBinding.ensureInitialized().capturing(
+      () => loadModuleFromBytes(bytes),
+    );
+    if (project.root == null) {
+      project.lifetime.dispose();
+      throw StateError('Project did not provide a widget before startup timed out');
+    }
+    return _InterpretedModule(project.root, project.lifetime);
+  }
+}
+
+/// The digest of this build's host, which the computer's bytecode must have been
+/// compiled for. It is written into the app's assets after the host is compiled,
+/// since it is made from the compiled host and could not be inside it.
+Future<String> _hostDigest() async {
+  final Object? json = jsonDecode(await rootBundle.loadString('zapbird_host.json'));
+  final host = json is Map ? json['host'] : null;
+  if (host is! String || !RegExp(r'^[a-f0-9]{64}$').hasMatch(host)) {
+    throw StateError('This build has no host digest');
+  }
+  return host;
+}
+
+Future<void> main() async {
+  if (!const bool.fromEnvironment('dart.vm.product')) {
+    throw StateError('The bytecode runner is a release build');
+  }
+  // The binding starts inside the zone that collects the project's output, and
+  // before anything reads the app's assets, which need it.
+  runCapturingOutput(ProjectLog.shared, () async {
+    RunnerBinding.ensureInitialized();
+    // The Dart side of the runner's plugins, as the Flutter tool would register it.
+    registerRunnerPlugins();
+    final host = await _hostDigest();
+    // What lib/main.dart does for the open-source runner, which this host replaces as the
+    // app's entry: the appearance chosen last time is read before the first frame, so the
+    // app does not open in the phone's own mode and switch; the store build's privacy, terms
+    // and support addresses are read from its branding file; and the opening animation plays.
+    final mode = await AppearanceStore().load();
+    final branding = await Branding.load(rootBundle);
+    runApp(
+      RunnerApp(
+        showSplash: true,
+        initialThemeMode: mode,
+        branding: branding,
+        bytecode: BytecodeEnvironment(
+          loader: const _DynamicModulesLoader(),
+          host: host,
+          patchTarget: EnginePatchTarget(NativePatchChannel()),
+        ),
+      ),
+    );
+  });
+}

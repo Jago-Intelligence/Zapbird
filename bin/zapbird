@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+# Follow links, so a link from a folder on PATH finds the repository.
+source=$0
+while [ -h "$source" ]; do
+  directory=$(CDPATH= cd -- "$(dirname -- "$source")" && pwd)
+  source=$(readlink "$source")
+  case $source in
+    /*) ;;
+    *) source=$directory/$source ;;
+  esac
+done
+repo_dir=$(CDPATH= cd -- "$(dirname -- "$source")/.." && pwd)
+exec dart run "$repo_dir/packages/zapbird_cli/bin/zapbird.dart" "$@"

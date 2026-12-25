@@ -1,0 +1,22 @@
+name: stateful_patch_tests
+description: Isolated checks for the state-preserving patch flow. No engine changes.
+publish_to: none
+environment:
+  sdk: '>=3.11.5 <3.12.0'
+dependencies:
+  flutter:
+    sdk: flutter
+  zapbird_protocol:
+    path: ../../packages/zapbird_protocol
+  zapbird_runtime:
+    path: ../../packages/zapbird_runtime
+  provider: 6.1.5+1
+  flutter_riverpod: 3.3.2
+  flutter_bloc: 9.1.1
+  get: 4.7.3
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+dependency_overrides:
+  zapbird_protocol:
+    path: ../../packages/zapbird_protocol

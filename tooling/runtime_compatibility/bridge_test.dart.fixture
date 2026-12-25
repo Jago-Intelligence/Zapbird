@@ -1,0 +1,32 @@
+import 'dart:io';
+import 'package:dart_eval/dart_eval.dart';
+import 'package:dart_eval/dart_eval_bridge.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_eval/flutter_eval.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  testWidgets('existing bindings render a basic widget', (tester) async {
+    final compiler = Compiler()..addPlugin(const FlutterEvalPlugin());
+    final program = compiler.compile({
+      'demo': {
+        'main.dart':
+            "import 'package:flutter/widgets.dart'; Widget createPreview() => Center(child: Text('Bridge baseline'));",
+      },
+    });
+    final runtime = Runtime.ofProgram(program)
+      ..addPlugin(const FlutterEvalPlugin());
+    final value =
+        runtime.executeLib('package:demo/main.dart', 'createPreview') as $Value;
+    await tester.pumpWidget(MaterialApp(home: value.$value as Widget));
+    expect(find.text('Bridge baseline'), findsOneWidget);
+  });
+  test('ordinary main and counter compile without source rewriting', () {
+    final compiler = Compiler()..addPlugin(const FlutterEvalPlugin());
+    final source = File('lib/counter.dart').readAsStringSync();
+    final program = compiler.compile({
+      'demo': {'main.dart': source},
+    });
+    expect(program.write(), isNotEmpty);
+  });
+}

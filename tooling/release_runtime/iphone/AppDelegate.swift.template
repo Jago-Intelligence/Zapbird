@@ -1,0 +1,75 @@
+import Flutter
+import UIKit
+import UniformTypeIdentifiers
+
+@main
+@objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate,
+  UIDocumentPickerDelegate {
+  private var pendingImport: FlutterResult?
+  private var channel: FlutterMethodChannel?
+
+  override func application(
+    _ application: UIApplication,
+    didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
+  ) -> Bool {
+    return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
+    channel = FlutterMethodChannel(
+      name: "dev.zapbird.releaseProbe",
+      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+    )
+    channel?.setMethodCallHandler { [weak self] call, result in
+      guard call.method == "importBytecode" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      self?.selectPayload(result)
+    }
+  }
+
+  private func selectPayload(_ result: @escaping FlutterResult) {
+    guard pendingImport == nil else {
+      result(FlutterError(code: "busy", message: "An import is open", details: nil))
+      return
+    }
+    let windows = UIApplication.shared.connectedScenes
+      .compactMap { $0 as? UIWindowScene }.flatMap { $0.windows }
+    guard var presenter = windows.first(where: { $0.isKeyWindow })?.rootViewController else {
+      result(FlutterError(code: "window", message: "No active window", details: nil))
+      return
+    }
+    while let presented = presenter.presentedViewController { presenter = presented }
+    pendingImport = result
+    let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.data], asCopy: true)
+    picker.delegate = self
+    picker.allowsMultipleSelection = false
+    presenter.present(picker, animated: true)
+  }
+
+  func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+    pendingImport?(nil)
+    pendingImport = nil
+  }
+
+  func documentPicker(
+    _ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]
+  ) {
+    defer { pendingImport = nil }
+    guard let url = urls.first else { pendingImport?(nil); return }
+    let accessed = url.startAccessingSecurityScopedResource()
+    defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+    do {
+      let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+      guard size > 0 && size <= 8 * 1024 * 1024 else {
+        throw NSError(domain: "ReleaseProbe", code: 1,
+                      userInfo: [NSLocalizedDescriptionKey: "Payload must be 1 byte to 8 MiB"])
+      }
+      let data = try Data(contentsOf: url, options: .mappedIfSafe)
+      pendingImport?(FlutterStandardTypedData(bytes: data))
+    } catch {
+      pendingImport?(FlutterError(code: "file", message: error.localizedDescription, details: nil))
+    }
+  }
+}

@@ -1,0 +1,23 @@
+name: Windows CLI
+# Builds zapbird.exe on Windows and keeps it as a download of this run.
+# Publish it from a Mac with tooling/publish_cli.py --binary <file> --target windows-x64.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cli:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.41.7
+      - run: flutter pub get
+      - run: dart compile exe packages/zapbird_cli/bin/zapbird.dart -o zapbird-windows-x64.exe
+      - run: .\zapbird-windows-x64.exe --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zapbird-windows-x64
+          path: zapbird-windows-x64.exe

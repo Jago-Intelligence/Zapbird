@@ -1,0 +1,23 @@
+name: macOS Intel CLI
+# Builds zapbird for Intel Macs and keeps it as a download of this run.
+# Publish it with tooling/publish_cli.py --binary <file> --target macos-x64.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cli:
+    runs-on: macos-15-intel
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: 3.41.7
+      - run: flutter pub get
+      - run: dart compile exe packages/zapbird_cli/bin/zapbird.dart -o zapbird-macos-x64
+      - run: ./zapbird-macos-x64 --version && file zapbird-macos-x64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: zapbird-macos-x64
+          path: zapbird-macos-x64

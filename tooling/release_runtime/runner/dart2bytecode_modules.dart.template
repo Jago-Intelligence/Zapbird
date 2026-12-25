@@ -1,0 +1,225 @@
+// Compiles a project to bytecode like the SDK's dart2bytecode, and gives every
+// library in the result an identity of its own.
+//
+// The VM refuses to load a library whose URI is already loaded, and a module is
+// a whole project, so a second load of an edited project fails ("library ... is
+// already loaded"). Marking each module's libraries with a module id before the
+// bytecode is written makes the second load a different set of libraries. Host
+// libraries, which the module only refers to, are left alone.
+//
+// The compile steps follow pkg/dart2bytecode/lib/dart2bytecode.dart in the Dart
+// SDK (BSD-3-Clause, Copyright (c) 2024, the Dart project authors), reduced to
+// the options the runner uses.
+import 'dart:async';
+import 'dart:convert' show jsonDecode;
+import 'dart:io' as io show exitCode, File, IOSink;
+
+import 'package:args/args.dart' show ArgParser;
+import 'package:dart2bytecode/bytecode_generator.dart' show generateBytecode;
+import 'package:dart2bytecode/options.dart' show BytecodeOptions;
+import 'package:front_end/src/api_unstable/vm.dart'
+    show
+        CfeDiagnosticMessage,
+        CompilerOptions,
+        InvocationMode,
+        Verbosity,
+        parseExperimentalArguments,
+        parseExperimentalFlags,
+        resolveInputUri;
+import 'package:kernel/ast.dart';
+import 'patch_library.dart';
+import 'package:vm/kernel_front_end.dart'
+    show
+        ErrorDetector,
+        ErrorPrinter,
+        KernelCompilationArguments,
+        badUsageExitCode,
+        compileTimeErrorExitCode,
+        compileToKernel,
+        convertToPackageUri,
+        createFrontEndFileSystem,
+        createFrontEndTarget,
+        parseCommandLineDefines,
+        successExitCode;
+
+final _parser = ArgParser(allowTrailingOptions: true)
+  ..addOption('platform')
+  ..addOption('packages')
+  ..addOption('output', abbr: 'o')
+  ..addOption('target', defaultsTo: 'vm')
+  ..addMultiOption('define', abbr: 'D')
+  ..addOption('import-dill')
+  ..addOption('validate')
+  ..addOption('module-id', help: 'Marks every library of this module')
+  ..addOption('defines-file', help: 'JSON object of String.fromEnvironment values')
+  ..addOption('patch-root-id', help: 'Compile a patch for the module with this id')
+  ..addOption('patch-members', help: 'JSON list of the methods to replace');
+
+Future<void> main(List<String> arguments) async {
+  io.exitCode = await _run(arguments);
+}
+
+Future<int> _run(List<String> arguments) async {
+  final options = _parser.parse(arguments);
+  final platform = options['platform'] as String?;
+  final input = options.rest.singleOrNull;
+  final moduleId = options['module-id'] as String?;
+  if (input == null || platform == null || moduleId == null) {
+    print('Usage: dart2bytecode_modules --platform vm_platform.dill '
+        '--module-id id [--import-dill host.dill] [--validate interface.yaml] '
+        '--packages packages.json --output out.bytecode input.dart');
+    return badUsageExitCode;
+  }
+  if (!RegExp(r'^[A-Za-z0-9_-]{1,40}$').hasMatch(moduleId)) {
+    print('The module id must be letters, digits, _ or -.');
+    return badUsageExitCode;
+  }
+  final output = (options['output'] as String?) ?? '$input.bytecode';
+  final packages = options['packages'] as String?;
+  final importDill = options['import-dill'] as String?;
+  final validate = options['validate'] as String?;
+  final defines = <String, String>{};
+  if (!parseCommandLineDefines(options['define'] as List<String>, defines, '')) {
+    return badUsageExitCode;
+  }
+
+  // Values for String.fromEnvironment come from a file, not the command line, so
+  // that keys in them are not visible to other programs on this computer.
+  final definesFile = options['defines-file'] as String?;
+  if (definesFile != null) {
+    final Object? decoded = jsonDecode(io.File(definesFile).readAsStringSync());
+    if (decoded is! Map<String, Object?>) {
+      print('The defines file must be a JSON object.');
+      return badUsageExitCode;
+    }
+    for (final entry in decoded.entries) {
+      final value = entry.value;
+      if (value is! String) {
+        print('The value of ${entry.key} must be a string.');
+        return badUsageExitCode;
+      }
+      defines[entry.key] = value;
+    }
+  }
+
+  final fileSystem = createFrontEndFileSystem(null, null);
+  final packagesUri = packages != null ? resolveInputUri(packages) : null;
+  final verbosity = Verbosity.parseArgument(Verbosity.defaultValue);
+  final errorPrinter = ErrorPrinter(verbosity);
+  final errorDetector = ErrorDetector(previousErrorHandler: errorPrinter.call);
+  var mainUri = resolveInputUri(input);
+  if (packagesUri != null) {
+    mainUri = await convertToPackageUri(fileSystem, mainUri, packagesUri);
+  }
+  final bytecodeOptions = BytecodeOptions(enableAsserts: false);
+  final compilerOptions = CompilerOptions()
+    ..sdkSummary = Uri.base.resolveUri(Uri.file(platform))
+    ..fileSystem = fileSystem
+    ..additionalDills = [
+      if (importDill != null) Uri.base.resolveUri(Uri.file(importDill)),
+    ]
+    ..packagesFileUri = packagesUri
+    ..dynamicInterfaceSpecificationUri =
+        validate != null ? resolveInputUri(validate) : null
+    ..explicitExperimentalFlags = parseExperimentalFlags(
+      parseExperimentalArguments(null),
+      onError: print,
+    )
+    ..onDiagnostic = (CfeDiagnosticMessage message) {
+      errorDetector(message);
+    }
+    ..embedSourceText = bytecodeOptions.embedSourceText
+    ..invocationModes = InvocationMode.parseArguments('')
+    ..verbosity = verbosity
+    ..target = createFrontEndTarget(
+      options['target'] as String,
+      trackWidgetCreation: false,
+      supportMirrors: false,
+      isClosureContextLoweringEnabled:
+          bytecodeOptions.isClosureContextLoweringEnabled,
+    );
+  if (compilerOptions.target == null) {
+    print('Failed to create the front-end target.');
+    return badUsageExitCode;
+  }
+
+  final results = await compileToKernel(
+    KernelCompilationArguments(
+      source: mainUri,
+      options: compilerOptions,
+      requireMain: false,
+      includePlatform: false,
+      environmentDefines: Map.of(defines),
+      enableAsserts: false,
+    ),
+  );
+  errorPrinter.printCompilationMessages();
+  final Component? component = results.component;
+  if (errorDetector.hasCompilationErrors || component == null) {
+    return compileTimeErrorExitCode;
+  }
+
+  final libraries = component.libraries
+      .where((library) => !results.loadedLibraries.contains(library))
+      .toList();
+  // The entry first and the rest in a fixed order, as the resident compiler
+  // writes them, so that both give the same bytes for the same sources.
+  libraries.sort((a, b) {
+    final aEntry = a.importUri.scheme == 'file' ? 0 : 1;
+    final bEntry = b.importUri.scheme == 'file' ? 0 : 1;
+    if (aEntry != bEntry) return aEntry - bEntry;
+    return a.importUri.toString().compareTo(b.importUri.toString());
+  });
+  final patchRoot = options['patch-root-id'] as String?;
+  final patchMembers = options['patch-members'] as String?;
+  if (patchRoot != null) {
+    if (patchMembers == null || !RegExp(r'^[A-Za-z0-9_-]{1,40}$').hasMatch(patchRoot)) {
+      print('A patch needs --patch-members and a valid --patch-root-id.');
+      return badUsageExitCode;
+    }
+    // The running code is the module with this id. The patch refers to its
+    // libraries by the names they have there, and contains only new bodies.
+    for (final library in libraries) {
+      library.importUri = library.importUri.replace(fragment: patchRoot);
+    }
+    final patch = buildPatchLibrary(
+      component,
+      libraries,
+      jsonDecode(io.File(patchMembers).readAsStringSync()) as List<Object?>,
+      moduleId,
+      print,
+      hierarchy: results.classHierarchy,
+      coreTypes: results.coreTypes,
+      hostLibraries: results.loadedLibraries,
+    );
+    if (patch == null) return unsupportedPatchExitCode;
+    final io.IOSink out = io.File(output).openWrite();
+    generateBytecode(
+      component,
+      out,
+      libraries: [patch],
+      hierarchy: results.classHierarchy!,
+      coreTypes: results.coreTypes!,
+      options: bytecodeOptions,
+      target: compilerOptions.target!,
+    );
+    await out.close();
+    return successExitCode;
+  }
+  for (final library in libraries) {
+    library.importUri = library.importUri.replace(fragment: moduleId);
+  }
+  final io.IOSink sink = io.File(output).openWrite();
+  generateBytecode(
+    component,
+    sink,
+    libraries: libraries,
+    hierarchy: results.classHierarchy!,
+    coreTypes: results.coreTypes!,
+    options: bytecodeOptions,
+    target: compilerOptions.target!,
+  );
+  await sink.close();
+  return successExitCode;
+}
+

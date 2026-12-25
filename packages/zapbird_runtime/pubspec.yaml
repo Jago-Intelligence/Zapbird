@@ -1,0 +1,12 @@
+name: zapbird_runtime
+version: 0.1.0
+publish_to: none
+resolution: workspace
+environment:
+  sdk: '>=3.11.5 <3.12.0'
+dependencies:
+  zapbird_protocol: 0.1.0
+  crypto: 3.0.7
+  dart_eval: 0.8.5
+dev_dependencies:
+  test: 1.30.0

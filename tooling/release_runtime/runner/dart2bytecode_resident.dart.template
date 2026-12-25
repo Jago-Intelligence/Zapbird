@@ -1,0 +1,366 @@
+// A bytecode compiler that stays running between saves.
+//
+// It does what dart2bytecode_modules does, but keeps the front end's state, so a
+// save recompiles only the files that changed. The platform and the host are
+// loaded once, which is most of the cost of starting a compiler. The output of a
+// compile is the same as the one-shot compiler's for the same sources and module
+// id; a test in the server compares them.
+//
+// The server writes one JSON request per line to standard input and reads one
+// JSON response per line from standard output:
+//
+//   {"id": 1, "module": "m1", "output": "/work/app.bytecode",
+//    "changed": ["file:///project/lib/main.dart"]}
+//
+//   {"id": 1, "ok": true, "libraries": 12, "milliseconds": 87}
+//   {"id": 1, "ok": false, "messages": ["lib/main.dart:3:1: Error: ..."]}
+//
+// What cannot change while it runs is given on the command line: the platform,
+// the host, the interface, the package configuration, the defines and the entry.
+// The server starts a new compiler when any of them changes.
+//
+// The compile steps follow pkg/dart2bytecode/lib/dart2bytecode.dart in the Dart
+// SDK (BSD-3-Clause, Copyright (c) 2024, the Dart project authors).
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io' as io;
+
+import 'package:args/args.dart' show ArgParser;
+import 'package:dart2bytecode/bytecode_generator.dart' show generateBytecode;
+import 'package:dart2bytecode/options.dart' show BytecodeOptions;
+import 'package:front_end/src/api_unstable/vm.dart'
+    show
+        CfeDiagnosticMessage,
+        CompilerOptions,
+        IncrementalKernelGenerator,
+        InvocationMode,
+        Verbosity,
+        parseExperimentalArguments,
+        parseExperimentalFlags,
+        resolveInputUri;
+// `knownModuleLibraries` is a hook that the prepare step adds to the front end
+// (see build_resident_compiler in prepare_runner_release.py).
+import 'package:front_end/src/kernel/dynamic_module_validator.dart'
+    as validator
+    show knownModuleLibraries;
+import 'package:kernel/ast.dart';
+import 'patch_library.dart';
+import 'package:kernel/class_hierarchy.dart' show ClassHierarchy;
+import 'package:kernel/core_types.dart' show CoreTypes;
+import 'package:kernel/target/targets.dart' show Target;
+import 'package:kernel/kernel.dart' show loadComponentFromBinary;
+import 'package:vm/kernel_front_end.dart'
+    show
+        ErrorDetector,
+        ErrorPrinter,
+        convertToPackageUri,
+        createFrontEndFileSystem,
+        createFrontEndTarget,
+        parseCommandLineDefines;
+
+final _parser = ArgParser()
+  ..addOption('platform')
+  ..addOption('packages')
+  ..addOption('import-dill')
+  ..addOption('validate')
+  ..addOption('target', defaultsTo: 'flutter')
+  ..addOption('entry')
+  ..addMultiOption('define', abbr: 'D')
+  ..addOption('defines-file');
+
+Future<void> main(List<String> arguments) async {
+  final options = _parser.parse(arguments);
+  final platform = options['platform'] as String?;
+  final packages = options['packages'] as String?;
+  final importDill = options['import-dill'] as String?;
+  final validate = options['validate'] as String?;
+  final entry = options['entry'] as String?;
+  if (platform == null || packages == null || entry == null) {
+    io.stderr.writeln('Usage: dart2bytecode_resident --platform vm_platform.dill '
+        '--packages packages.json --entry entry.dart [--import-dill host.dill] '
+        '[--validate interface.yaml] [-Dname=value ...] [--defines-file defines.json]');
+    io.exitCode = 64;
+    return;
+  }
+  final defines = <String, String>{};
+  if (!parseCommandLineDefines(options['define'] as List<String>, defines, '')) {
+    io.exitCode = 64;
+    return;
+  }
+  final definesFile = options['defines-file'] as String?;
+  if (definesFile != null) {
+    final Object? decoded = jsonDecode(io.File(definesFile).readAsStringSync());
+    if (decoded is! Map<String, Object?>) {
+      io.stderr.writeln('The defines file must be a JSON object.');
+      io.exitCode = 64;
+      return;
+    }
+    for (final item in decoded.entries) {
+      final value = item.value;
+      if (value is! String) {
+        io.stderr.writeln('The value of ${item.key} must be a string.');
+        io.exitCode = 64;
+        return;
+      }
+      defines[item.key] = value;
+    }
+  }
+
+  final fileSystem = createFrontEndFileSystem(null, null);
+  final packagesUri = resolveInputUri(packages);
+  final mainUri =
+      await convertToPackageUri(fileSystem, resolveInputUri(entry), packagesUri);
+  final verbosity = Verbosity.parseArgument(Verbosity.defaultValue);
+  final bytecodeOptions = BytecodeOptions(enableAsserts: false);
+
+  // The messages of the compile in progress.
+  var messages = <String>[];
+  var printer = ErrorPrinter(verbosity, println: messages.add);
+  var detector = ErrorDetector(previousErrorHandler: printer.call);
+
+  final compilerOptions = CompilerOptions()
+    ..sdkSummary = Uri.base.resolveUri(Uri.file(platform))
+    ..fileSystem = fileSystem
+    ..packagesFileUri = packagesUri
+    ..dynamicInterfaceSpecificationUri =
+        validate != null ? resolveInputUri(validate) : null
+    ..explicitExperimentalFlags = parseExperimentalFlags(
+      parseExperimentalArguments(null),
+      onError: messages.add,
+    )
+    ..onDiagnostic = (CfeDiagnosticMessage message) {
+      detector(message);
+    }
+    ..embedSourceText = bytecodeOptions.embedSourceText
+    ..invocationModes = InvocationMode.parseArguments('')
+    ..verbosity = verbosity
+    ..target = createFrontEndTarget(
+      options['target'] as String,
+      trackWidgetCreation: false,
+      supportMirrors: false,
+      isClosureContextLoweringEnabled:
+          bytecodeOptions.isClosureContextLoweringEnabled,
+    );
+  final target = compilerOptions.target!;
+
+  compilerOptions.environmentDefines = target.updateEnvironmentDefines(defines);
+
+  // The platform and the host are loaded as one component the front end treats
+  // as already compiled, so only the project's own libraries are built.
+  final base = loadComponentFromBinary(platform);
+  if (importDill != null) loadComponentFromBinary(importDill, base);
+  final loaded = base.libraries.toSet();
+  final generator =
+      IncrementalKernelGenerator.fromComponent(compilerOptions, [mainUri], base);
+
+  // The module's libraries after the last good compile. The validator needs them
+  // to tell the module's own classes from the host's when only some libraries
+  // are rebuilt.
+  var known = <Library>[];
+  validator.knownModuleLibraries = () => known;
+
+  // Source files as the front end last read them. A file whose size or time moved
+  // is told to the front end before each compile, so a save is noticed even when
+  // the server's list of changes misses it.
+  var stamps = <Uri, String>{};
+  String stampOf(Uri uri) {
+    try {
+      final stat = io.File.fromUri(uri).statSync();
+      if (stat.type == io.FileSystemEntityType.notFound) return 'gone';
+      return '${stat.size}|${stat.modified.microsecondsSinceEpoch}';
+    } on Object {
+      return 'gone';
+    }
+  }
+
+  void reply(Map<String, Object?> response) =>
+      io.stdout.writeln(jsonEncode(response));
+  reply({'ready': true, 'loadedLibraries': loaded.length});
+
+  await for (final line in io.stdin
+      .transform(utf8.decoder)
+      .transform(const LineSplitter())) {
+    if (line.trim().isEmpty) continue;
+    Object? id;
+    try {
+      final request = jsonDecode(line) as Map<String, Object?>;
+      id = request['id'];
+      final module = request['module'] as String;
+      final output = request['output'] as String;
+      if (!RegExp(r'^[A-Za-z0-9_-]{1,40}$').hasMatch(module)) {
+        reply({'id': id, 'ok': false, 'messages': ['Bad module id.']});
+        continue;
+      }
+      final timer = Stopwatch()..start();
+      for (final changed in (request['changed'] as List<Object?>? ?? const [])) {
+        generator.invalidate(Uri.parse(changed as String));
+      }
+      for (final entry in stamps.entries) {
+        if (stampOf(entry.key) != entry.value) generator.invalidate(entry.key);
+      }
+      if (request['all'] == true) generator.invalidateAllSources();
+      messages = <String>[];
+      printer = ErrorPrinter(verbosity, println: messages.add);
+      detector = ErrorDetector(previousErrorHandler: printer.call);
+      final result = await generator.computeDelta(
+        entryPoints: [mainUri],
+        fullComponent: true,
+      );
+      final frontEnd = timer.elapsedMilliseconds;
+      // Only what is not part of the host can change: the module's libraries and
+      // their part files.
+      final sources = <Uri>{};
+      for (final library in result.component.libraries) {
+        if (loaded.contains(library)) continue;
+        sources.add(library.fileUri);
+        for (final part in library.parts) {
+          sources.add(library.fileUri.resolve(part.partUri));
+        }
+      }
+      stamps = {
+        for (final uri in sources)
+          if (uri.isScheme('file')) uri: stampOf(uri),
+      };
+      printer.printCompilationMessages();
+      final libraries = [
+        for (final library in result.component.libraries)
+          if (!loaded.contains(library)) library,
+      ];
+      if (detector.hasCompilationErrors) {
+        // The front end keeps the files with errors as they are until they are
+        // changed, and the server names them again in the next request.
+        reply({'id': id, 'ok': false, 'messages': messages});
+        continue;
+      }
+      known = libraries;
+      // The bytecode lists the entry first and the rest in a fixed order, whatever
+      // order the front end kept them in.
+      libraries.sort((a, b) {
+        final aEntry = a.importUri.scheme == 'file' ? 0 : 1;
+        final bEntry = b.importUri.scheme == 'file' ? 0 : 1;
+        if (aEntry != bEntry) return aEntry - bEntry;
+        return a.importUri.toString().compareTo(b.importUri.toString());
+      });
+      // A patch for the module a phone runs, from the same state of the front end:
+      // only the changed bodies, written against that module's names.
+      Map<String, Object?>? patchReply;
+      final patchRequest = request['patch'] as Map<String, Object?>?;
+      if (patchRequest != null) {
+        patchReply = await writePatch(
+          result.component,
+          libraries,
+          patchRequest,
+          result.classHierarchy,
+          result.coreTypes,
+          bytecodeOptions,
+          target,
+          loaded,
+        );
+      }
+      // Each module's libraries get an identity of their own, so that a second
+      // load does not collide with the first. The front end keeps these
+      // libraries between compiles, so the names are put back afterwards.
+      final names = {for (final library in libraries) library: library.importUri};
+      try {
+        for (final library in libraries) {
+          library.importUri = library.importUri.replace(fragment: module);
+        }
+        final sink = io.File(output).openWrite();
+        generateBytecode(
+          result.component,
+          sink,
+          libraries: libraries,
+          hierarchy: result.classHierarchy,
+          coreTypes: result.coreTypes,
+          options: bytecodeOptions,
+          target: target,
+        );
+        await sink.close();
+      } finally {
+        for (final item in names.entries) {
+          item.key.importUri = item.value;
+        }
+      }
+      reply({
+        'id': id,
+        'ok': true,
+        'libraries': libraries.length,
+        'milliseconds': timer.elapsedMilliseconds,
+        'frontEndMilliseconds': frontEnd,
+        if (patchReply != null) 'patch': patchReply,
+      });
+    } on Object catch (error, stack) {
+      // Anything unexpected leaves the compiler in an unknown state. It says so
+      // and exits; the server starts a fresh one.
+      reply({'id': id, 'ok': false, 'fatal': true, 'messages': ['$error\n$stack']});
+      await io.stdout.flush();
+      io.exit(70);
+    }
+  }
+}
+
+/// Writes the patch module of [request] and leaves the front end's libraries as
+/// they were. Reports whether it worked and, if not, why.
+Future<Map<String, Object?>> writePatch(
+  Component component,
+  List<Library> libraries,
+  Map<String, Object?> request,
+  ClassHierarchy hierarchy,
+  CoreTypes coreTypes,
+  BytecodeOptions options,
+  Target target,
+  Iterable<Library> host,
+) async {
+  final root = request['root'] as String;
+  final module = request['module'] as String;
+  final pattern = RegExp(r'^[A-Za-z0-9_-]{1,40}$');
+  if (!pattern.hasMatch(root) || !pattern.hasMatch(module)) {
+    return {'ok': false, 'problem': 'Bad module id.'};
+  }
+  final names = {for (final library in libraries) library: library.importUri};
+  Library? patch;
+  String? problem;
+  try {
+    // The running module's libraries carry its id.
+    for (final library in libraries) {
+      library.importUri = library.importUri.replace(fragment: root);
+    }
+    patch = buildPatchLibrary(
+      component,
+      libraries,
+      request['members'] as List<Object?>,
+      module,
+      (text) => problem ??= text,
+      hierarchy: hierarchy,
+      coreTypes: coreTypes,
+      hostLibraries: host,
+    );
+    if (patch == null) return {'ok': false, 'problem': problem ?? 'Unsupported.'};
+    final sink = io.File(request['output'] as String).openWrite();
+    generateBytecode(
+      component,
+      sink,
+      libraries: [patch],
+      hierarchy: hierarchy,
+      coreTypes: coreTypes,
+      options: options,
+      target: target,
+    );
+    await sink.close();
+    return {'ok': true};
+  } finally {
+    for (final item in names.entries) {
+      item.key.importUri = item.value;
+    }
+    if (patch != null) {
+      component.libraries.remove(patch);
+      patch.parent = null;
+      try {
+        patch.reference.canonicalName?.unbind();
+      } on Object {
+        // A name left behind is harmless: the id is never used again.
+      }
+    }
+  }
+}
+
